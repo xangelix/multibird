@@ -1,0 +1,2 @@
+# Product names written in prose, not code.
+doc-valid-idents = ["NetBird", "WireGuard", "nftables", "..", "PathChanged"]

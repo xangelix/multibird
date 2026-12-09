@@ -1,0 +1,35 @@
+[package]
+name = "multibird"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Puts one Linux machine on several NetBird networks at once: one independent NetBird daemon per network, under systemd."
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/xangelix/multibird"
+keywords = ["netbird", "wireguard", "vpn", "systemd", "networking"]
+categories = ["command-line-utilities", "network-programming"]
+include = ["/src/", "/tests/", "/README.md", "/CHANGELOG.md", "/DESIGN.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
+
+[dependencies]
+# The command line: subcommands, options, help and usage errors.
+clap = { version = "4.6.10", default-features = false, features = ["std", "help", "usage", "error-context", "suggestions", "derive"] }
+# `netbird status --json`, NetBird's JSON configs, the registry and `--json` output.
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+
+[dev-dependencies]
+# Fake filesystem roots for the tests.
+tempfile = "3.27.0"
+
+[lints.rust]
+unsafe_code = "forbid"
+unreachable_pub = "warn"
+missing_docs = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
