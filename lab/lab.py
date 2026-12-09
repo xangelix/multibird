@@ -26,6 +26,7 @@ import re
 import secrets
 import shlex
 import shutil
+import signal
 import socket
 import ssl
 import subprocess
@@ -227,6 +228,12 @@ class Lab:
     def scp(self, local, remote):
         sh(["scp", "-q", "-i", str(WORK / "ssh/id_rsa"), "-P", str(self.port), "-o", "StrictHostKeyChecking=no",
             "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR", str(local), f"alice@127.0.0.1:{remote}"])
+
+    def journals(self, item):
+        """Each daemon's last journal lines, as evidence for a failed item."""
+        for n in NETS:
+            p = self.vm(f"sudo journalctl -u multibird-{n}.service --no-pager -o cat -n 40", check=False, timeout=60)
+            evid(item, f"$ journalctl -u multibird-{n}.service -n 40\n{p.stdout}")
 
     def status(self, net):
         p = self.vm(f"multibird netbird {net} -- status --json", check=False, timeout=60)
@@ -433,12 +440,16 @@ package() {{
         hosts = "".join(f"{self.ip[n]} {n}.lab\n" for n in NETS)
         self.vm("sudo tee -a /etc/hosts >/dev/null", input=hosts)
         self.vm("sudo update-ca-trust")
-        # Load WireGuard before the upgrade replaces the running kernel's modules, so the
-        # daemons run kernel WireGuard as on a real machine; then a full upgrade (no partial
-        # upgrades on Arch) with nftables and python (the lab's inbound test server).
-        self.vm("sudo modprobe wireguard")
+        # A full upgrade (no partial upgrades on Arch) with nftables and python (the lab's inbound
+        # test server), then a reboot: the upgrade replaces the running kernel's modules, and
+        # without nf_tables and wireguard for the running kernel NetBird has no firewall.
         wait(lambda: self.vm("sudo pacman -Syu --noconfirm --needed nftables python >/dev/null", check=False, timeout=1200).returncode == 0,
              1500, step=20, what="pacman -Syu in the VM")
+        self.vm("sudo systemctl reboot", check=False, timeout=30)
+        time.sleep(10)
+        wait(lambda: self.vm("systemctl is-system-running --wait >/dev/null 2>&1; true", check=False, timeout=300).returncode == 0, 600,
+             step=5, what="the VM back from its reboot")
+        self.vm("sudo nft list tables >/dev/null && sudo modprobe wireguard")
         info = self.vm("uname -r; systemctl --version | head -1; readlink /etc/resolv.conf; systemctl is-active systemd-resolved; nft --version").stdout
         evid("L0", f"VM: {' | '.join(info.split(chr(10)))}")
         if "stub-resolv.conf" not in info:
@@ -777,6 +788,12 @@ def main():
     WORK.mkdir(parents=True, exist_ok=True)
     lab = Lab(args)
     items = args.items.split(",")
+
+    def stop(signum, _frame):
+        raise SystemExit(f"stopped by signal {signum}")
+    # A stopped run (SIGTERM, SIGHUP) still cleans up: the finally below runs.
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGHUP, stop)
     try:
         log("L0: fetching, certificates, packages")
         lab.fetch()
@@ -798,13 +815,21 @@ def main():
             if it not in items:
                 continue
             log(f"{it}")
+            before = len(RESULTS)
             try:
                 fn()
             except Exception as e:  # noqa: BLE001
                 result(it, "ERROR", f"{type(e).__name__}: {e}")
+            if any(v not in ("PASS", "INFO") for _, v, _ in RESULTS[before:]):
+                try:
+                    lab.journals(it)
+                except Exception as e:  # noqa: BLE001
+                    evid(it, f"no journals: {e}")
         lab.extras()
     except Exception as e:  # noqa: BLE001
         result("L0", "ERROR", f"{type(e).__name__}: {e}")
+    except SystemExit as e:
+        result("STOP", "ERROR", str(e))
     finally:
         write_results(lab)
         lab.cleanup()
