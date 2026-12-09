@@ -809,26 +809,26 @@ mod tests {
 
     #[test]
     fn the_real_runner_captures_and_times_out() {
-        let out = RealRunner
-            .run(&Cmd::new("sh", ["-c", "echo out; echo err >&2; exit 3"]))
-            .unwrap();
+        // Real processes start only while no test has a lock file open (crate::lock).
+        let run = |cmd: &Cmd| crate::lock::spawning_alone(|| RealRunner.run(cmd));
+        let out = run(&Cmd::new("sh", ["-c", "echo out; echo err >&2; exit 3"])).unwrap();
         assert_eq!(out.code, Some(3));
         assert_eq!(out.stdout, "out\n");
         assert_eq!(out.stderr, "err\n");
         let mut slow = Cmd::new("sleep", ["5"]);
         slow.timeout = Some(Duration::from_millis(100));
-        let out = RealRunner.run(&slow).unwrap();
+        let out = run(&slow).unwrap();
         assert!(out.timed_out);
         let mut prompt = Cmd::new("sh", ["-c", "echo 'Use this URL to log in:'; sleep 5"]);
         prompt.stop_when = Some("use this url".into());
-        let out = RealRunner.run(&prompt).unwrap();
+        let out = run(&prompt).unwrap();
         assert!(out.stopped && !out.timed_out && out.code.is_none());
         let mut env = Cmd::new("sh", ["-c", "echo \"$ONLY\"; echo \"${HOME:-none}\""]);
         env.env = Some(vec![
             ("ONLY".into(), "this".into()),
             ("PATH".into(), "/usr/bin:/bin".into()),
         ]);
-        assert_eq!(RealRunner.run(&env).unwrap().stdout, "this\nnone\n");
+        assert_eq!(run(&env).unwrap().stdout, "this\nnone\n");
     }
 
     #[test]
