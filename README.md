@@ -117,15 +117,24 @@ try works.
   network may have them. New networks start without; direct peer connections and DNS
   don't need them. Move them with `sudo multibird routes <name>`.
 - **A firewall that drops inbound traffic by default** (Arch's `/etc/nftables.conf`, say).
-  Each daemon adds an "accept from my interface" rule to it, but all daemons tag it the
-  same way: the second daemon adds none, and any daemon starting or stopping removes all
-  of them. Inbound connections then work over at most one network; outbound works over
-  all of them. `multibird doctor` prints the rule to add to your firewall's
-  configuration, with every NetBird interface on the machine:
-  `iifname { "wt0", "wt-work" } accept`. Reload the firewall, then
-  `sudo multibird restart --all`: a firewall configuration that starts with
+  With one, add your own accept for every NetBird interface; `multibird doctor` prints
+  it. Each daemon adds an "accept from my interface" rule to that firewall, but all
+  daemons tag it the same way, so there is one such rule for all of them: a daemon that
+  starts or stops deletes it, whichever daemon added it, and a daemon adds its own only
+  when none is there. Inbound connections then work over one network at a time, usually
+  the one whose daemon started last, so which one changes with boots, NetBird upgrades
+  and restarts. Right after a firewall reload, every daemon puts its rule back at the same
+  moment, and more than one network may work until the next start or stop. Outbound
+  works over all of them either way.
+
+  The rule `doctor` prints names every NetBird interface on the machine:
+  `iifname { "wt0", "wt-work" } accept`. Add it to the firewall's configuration, reload
+  the firewall, then `sudo multibird restart --all`: a configuration that starts with
   `flush ruleset` deletes NetBird's own tables too on every reload, and the daemons
-  rebuild them only when they start.
+  rebuild them only when they start. With two NetBird interfaces or more, `doctor`
+  doesn't count a rule of exactly NetBird's form (`iifname "wt-work" counter accept`,
+  without a comment), since the next restart may take it away: give a rule of yours in
+  that form a comment.
 - **The tray app.** NetBird's tray allows one copy per desktop session, so it shows one
   network at a time: quit it, then `multibird tray <name>` shows another.
 

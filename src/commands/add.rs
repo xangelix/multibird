@@ -392,13 +392,17 @@ pub(crate) fn warn_host_firewall(sys: &Sys, out: &mut Out<'_>) {
             missing.join(", ")
         ));
         out.more(
-            "NetBird's own accept rule is shared by all its daemons, so it covers at most one, and",
+            "NetBird's own accept rule is one for all its daemons: each deletes every copy when it",
         );
-        out.more("vanishes whenever a daemon restarts. Add this to that chain in your firewall configuration");
+        out.more("starts or stops, so it lets in one interface at a time, usually that of the daemon that");
+        out.more("started last. Add this to that chain in your firewall configuration (on Arch,");
+        out.more(format_args!(
+            "/etc/nftables.conf), reload it, then run sudo {TOOL} restart --all (it rebuilds"
+        ));
         out.more(
-            "(on Arch, /etc/nftables.conf), reload it, then rebuild NetBird's tables, which a",
+            "NetBird's tables if the reload deleted them, as a configuration that starts with",
         );
-        out.more(format_args!("reload deletes (sudo {TOOL} restart --all):"));
+        out.more("'flush ruleset' does):");
         out.more(format_args!("  {}", firewall::accept_rule(&ifaces)));
         out.more("Outbound connections work either way.");
     }

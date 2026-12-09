@@ -77,7 +77,7 @@ and what multibird does.
 | Interface name | `WgIface`, default `wt0`; `--interface-name` exists only on `up` (`client/cmd/up.go:71-72`); `service run` has no such flag (`client/cmd/service.go:121-137`). In kernel mode, creating the link deletes any existing link with the same name (`client/iface/device/wg_link_linux.go:45-65`). | `wt-<name>`, in the seed and restated by `login`. The `wt` prefix matters: each daemon skips `wt*` interfaces when gathering ICE candidates (`config.go:60-63`, `client/internal/stdnet/filter.go:11-26`). |
 | WireGuard port | `WgPort`, default 51820; `--wireguard-port` only on `up`. A taken port makes the daemon fall back to a random one (`client/internal/connect.go:770-777,875-898`). | The first free port from 51821, in the seed and restated by `login`; never one another registered network uses. |
 | nftables table | `NB_NFTABLES_TABLE`, default `netbird` (`client/firewall/nftables/manager_linux.go:27-40`). At start a daemon deletes and recreates every table with its own name, in `ip` and `ip6` (`manager_linux.go:600-614`). | `NB_NFTABLES_TABLE=multibird-<name>`. Without it, each daemon deletes the other's rules when it starts, including the rule that drops peers no policy allows. |
-| Accept rules in the host firewall | Each daemon inserts `iifname <its interface> accept` into every other filter table's input and forward base chains, tagged with fixed user data `inputaccept`, `frwacceptiif`, `frwacceptoif` (`client/firewall/nftables/family_linux.go:45-47`). The insert is skipped when *any* rule with the tag exists (`client/firewall/nftables/chains_linux.go:388-396`), and start and stop delete *every* rule with the tag (`chains_linux.go:491-506`). | Not fixable per daemon. Section 9. |
+| Accept rules in the host firewall | Each daemon inserts `iifname <its interface> accept` into every other filter table's input and forward base chains, tagged with fixed user data `inputaccept`, `frwacceptiif`, `frwacceptoif` (`client/firewall/nftables/family_linux.go:45-47`). The insert is skipped when *any* rule with the tag exists (`client/firewall/nftables/chains_linux.go:388-406`), and start and stop delete *every* rule with the tag (`family_linux.go:166-170,192-197`, `chains_linux.go:491-531`). After a firewall reload, every daemon's monitor puts its rule back at the same moment (`external_chain_monitor_linux.go`), not atomically. | Not fixable per daemon. Section 9. |
 | iptables backend | Fixed chain names `NETBIRD-ACL-INPUT`, `NETBIRD-RT-*` (`client/firewall/iptables/family_linux.go:31,42-45`), cleared on start. | Two daemons must not run on the iptables backend. `doctor` checks each daemon's nftables table exists. |
 | eBPF WireGuard proxy | Gone in 0.85.0. `NB_DISABLE_EBPF_WG_PROXY` is a deprecated alias of `NB_DISABLE_KERNEL_WG_PROXY` (`client/iface/wgproxy/factory_kernel.go:15-19`). Kernel mode uses a loopback proxy on the first free port in 3128-3228 (`client/iface/wgproxy/loopback/proxy.go:27-28,108-116`), so daemons don't collide. | Nothing to set. (Setups made for 0.80 disabled eBPF here.) |
 | Routing table and rules | Table 7120 (`NetbirdVPNTableID = 0x1BD0`, `client/internal/routemanager/systemops/systemops_linux.go:47`), rules at priorities 105 and 110 (`:80-87`). Hard-coded, no environment override. A daemon with client routes flushes table 7120 and its rules when it starts and when it stops (`client/internal/routemanager/manager.go:244-260,338-343`; `systemops_linux.go:137-156`). A daemon with client routes off never touches them (`manager.go:151,244`). | At most one network has client routes. Section 7. |
@@ -450,9 +450,11 @@ on the Docker bridge, and `"dns"` in `/etc/docker/daemon.json`).
 - The machine's own firewall: a native nftables firewall whose input chain drops by
   default (Arch's `/etc/nftables.conf` when `nftables.service` is on) needs an accept
   rule for every NetBird interface. NetBird adds one per daemon, but with one shared tag
-  (section 2): the second daemon finds the first one's rule and adds none, and any
-  daemon starting or stopping deletes all of them. Inbound connections then work over at
-  most one network; outbound works over all of them.
+  (section 2): a daemon that starts or stops deletes every daemon's rule, and a daemon
+  adds its own only when none is left. Inbound connections then work over one network at
+  a time, usually the one whose daemon started last (right after a firewall reload,
+  possibly more, until the next start or stop); outbound works over all of them. The
+  lab's L7 shows it (`lab/README.md`).
 - multibird can't fix that at run time: an `accept` in a table of its own doesn't
   override another table's `drop`, and rules inserted into the machine's table vanish
   whenever that firewall reloads. The fix belongs in the firewall's own configuration,
@@ -469,6 +471,12 @@ on the Docker bridge, and `"dns"` in `/etc/docker/daemon.json`).
 - A firewall configuration that starts with `flush ruleset` deletes every NetBird table
   as well on each reload, and a daemon rebuilds its table only when it starts. The advice therefore ends with `sudo multibird restart --all`, and
   `doctor` reports a connected daemon whose table is missing as an error.
+- With two NetBird interfaces or more, `doctor` doesn't count a rule of exactly NetBird's
+  form, `iifname "<interface>" counter accept` without a comment (NetBird's tag is raw
+  bytes, not an nftables comment, so `nft` lists it without one): such a rule lets one
+  network in today and maybe another after the next restart. A rule of the user's own in
+  exactly that form gets a warning too many, which a comment on it silences; `doctor`
+  never says "ok" about cover the next restart takes away.
 - firewalld (per-interface trust) and iptables-managed `filter` tables (exact-match
   `-i <interface> -j ACCEPT`, `chains_linux.go:244-277`) don't have the shared-tag
   problem.

@@ -1,11 +1,16 @@
 //! Reading the machine's nftables ruleset (`nft -j list ruleset`).
 //!
-//! Each NetBird daemon adds `iifname <its interface> accept` to the machine's own filter
-//! chains, but every daemon tags that rule the same way: the second daemon sees the first
-//! one's rule and adds none, and any daemon that starts or stops deletes all of them
-//! (NetBird 0.85.0, `client/firewall/nftables/chains_linux.go:388-396,491-506`). On a
-//! machine whose input chain drops by default, only the machine's own firewall
-//! configuration can let every NetBird interface in for good.
+//! Each NetBird daemon adds `iifname <its interface> counter accept` to the machine's own
+//! filter chains, but every daemon tags that rule the same way: a daemon that starts or
+//! stops deletes every daemon's copy, and a daemon adds its own only when no copy is there
+//! (NetBird 0.85.0, `client/firewall/nftables/family_linux.go:166-170,192-197`,
+//! `chains_linux.go:388-406,491-531`). So with two daemons or more it lets one interface in,
+//! usually the last daemon's to start; after a firewall reload, every daemon puts its copy
+//! back at the same moment, and one or more get in until the next start or stop
+//! (`external_chain_monitor_linux.go`). On a machine whose input chain drops by default,
+//! only the machine's own firewall configuration can let every NetBird interface in for
+//! good, so with two NetBird interfaces or more a rule of exactly NetBird's form doesn't
+//! count: a warning too many, never an "ok" that the next restart takes back.
 
 use serde_json::Value;
 
@@ -41,6 +46,10 @@ pub(crate) struct Rule {
     pub(crate) iifnames: Vec<String>,
     /// Whether the rule accepts.
     pub(crate) accepts: bool,
+    /// Whether it has exactly the form of NetBird's own accept rule: `iifname "<one name>"
+    /// counter accept` and no comment. NetBird tags its rule with raw bytes, not nftables'
+    /// comment format, so `nft` lists it without a comment.
+    pub(crate) netbirds: bool,
 }
 
 /// The ruleset.
@@ -87,6 +96,9 @@ pub(crate) fn parse(text: &str) -> Option<Ruleset> {
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
+            let netbirds = r.get("comment").is_none()
+                && matches!(exprs.as_slice(), [name, counter, verdict]
+                    if one_iifname(name) && counter.get("counter").is_some() && verdict.get("accept").is_some());
             let mut iifnames = Vec::new();
             let mut accepts = false;
             for e in &exprs {
@@ -121,10 +133,24 @@ pub(crate) fn parse(text: &str) -> Option<Ruleset> {
                 chain: s(r, "chain"),
                 iifnames,
                 accepts,
+                netbirds,
             });
         }
     }
     Some(rs)
+}
+
+/// `iifname == "<one name>"`, as NetBird writes it.
+fn one_iifname(e: &Value) -> bool {
+    e.get("match").is_some_and(|m| {
+        m.get("op").and_then(Value::as_str) == Some("==")
+            && m.get("left")
+                .and_then(|l| l.get("meta"))
+                .and_then(|meta| meta.get("key"))
+                .and_then(Value::as_str)
+                == Some("iifname")
+            && m.get("right").is_some_and(Value::is_string)
+    })
 }
 
 /// Tables iptables manages; NetBird adds per-interface rules to those, which don't clash.
@@ -155,21 +181,36 @@ impl Ruleset {
             .collect()
     }
 
-    /// The interfaces no accepting rule in this chain lets in.
+    /// The interfaces no accepting rule in this chain lets in for good. With two interfaces
+    /// or more, a rule of exactly NetBird's own form doesn't count (see the module docs);
+    /// with one, it is that daemon's own and comes back whenever it starts.
     pub(crate) fn uncovered<'a>(&self, chain: &Chain, ifaces: &'a [String]) -> Vec<&'a str> {
+        let shared = ifaces.len() > 1;
         ifaces
             .iter()
-            .filter(|i| {
-                !self.rules.iter().any(|r| {
-                    r.family == chain.family
-                        && r.table == chain.table
-                        && r.chain == chain.name
-                        && r.accepts
-                        && r.iifnames.iter().any(|n| name_matches(n, i))
-                })
-            })
+            .filter(|i| !self.lets_in(chain, i, shared))
             .map(String::as_str)
             .collect()
+    }
+
+    /// Of the interfaces [`Ruleset::uncovered`] names, those a rule of NetBird's own form
+    /// lets in right now.
+    pub(crate) fn held_by_netbird<'a>(&self, chain: &Chain, ifaces: &'a [String]) -> Vec<&'a str> {
+        self.uncovered(chain, ifaces)
+            .into_iter()
+            .filter(|i| self.lets_in(chain, i, false))
+            .collect()
+    }
+
+    fn lets_in(&self, chain: &Chain, iface: &str, skip_netbirds: bool) -> bool {
+        self.rules.iter().any(|r| {
+            r.family == chain.family
+                && r.table == chain.table
+                && r.chain == chain.name
+                && r.accepts
+                && !(skip_netbirds && r.netbirds)
+                && r.iifnames.iter().any(|n| name_matches(n, iface))
+        })
     }
 
     /// NetBird's iptables chains (a daemon on the iptables backend, seen through iptables-nft).
@@ -212,10 +253,12 @@ mod tests {
       {"table": {"family": "inet", "name": "filter", "handle": 1}},
       {"chain": {"family": "inet", "table": "filter", "name": "input", "handle": 1, "type": "filter", "hook": "input", "prio": 0, "policy": "drop"}},
       {"chain": {"family": "inet", "table": "filter", "name": "forward", "handle": 2, "type": "filter", "hook": "forward", "prio": 0, "policy": "drop"}},
+      {"rule": {"family": "inet", "table": "filter", "chain": "input", "handle": 12, "expr": [
+        {"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "wt-work"}}, {"counter": {"packets": 3, "bytes": 252}}, {"accept": null}]}},
       {"rule": {"family": "inet", "table": "filter", "chain": "input", "handle": 4, "expr": [
         {"match": {"op": "==", "left": {"ct": {"key": "state"}}, "right": ["established", "related"]}}, {"accept": null}]}},
       {"rule": {"family": "inet", "table": "filter", "chain": "input", "handle": 9, "expr": [
-        {"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "wt0"}}, {"counter": {"packets": 0, "bytes": 0}}, {"accept": null}]}},
+        {"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "wt0"}}, {"accept": null}]}},
       {"table": {"family": "ip", "name": "netbird", "handle": 3}},
       {"chain": {"family": "ip", "table": "netbird", "name": "netbird-acl-input-rules", "handle": 1}},
       {"chain": {"family": "ip", "table": "netbird", "name": "netbird-acl-input", "handle": 2, "type": "filter", "hook": "input", "prio": 0, "policy": "drop"}},
@@ -238,7 +281,9 @@ mod tests {
             ("filter", "input")
         );
         let ifaces = vec!["wt0".to_owned(), "wt-work".to_owned()];
+        // wt0 by the machine's own rule; wt-work only by NetBird's, which doesn't count.
         assert_eq!(rs.uncovered(drops[0], &ifaces), ["wt-work"]);
+        assert_eq!(rs.held_by_netbird(drops[0], &ifaces), ["wt-work"]);
         assert_eq!(
             rs.iptables_netbird_chains(),
             ["ip filter NETBIRD-ACL-INPUT"]
@@ -255,6 +300,7 @@ mod tests {
             chain: "input".into(),
             iifnames: vec!["wt*".into()],
             accepts: true,
+            netbirds: false,
         });
         let chain = rs.host_drop_chains(&[])[0].clone();
         assert_eq!(rs.uncovered(&chain, &ifaces), Vec::<&str>::new());
@@ -265,6 +311,58 @@ mod tests {
         .unwrap();
         let chain = set.host_drop_chains(&[])[0].clone();
         assert_eq!(set.uncovered(&chain, &ifaces), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn netbirds_own_rule_counts_for_one_daemon_only() {
+        let rs = parse(RULESET).unwrap();
+        let chain = rs.host_drop_chains(&[])[0].clone();
+        let flags: Vec<(String, bool)> = rs
+            .rules
+            .iter()
+            .filter(|r| r.chain == "input")
+            .map(|r| (r.iifnames.join(","), r.netbirds))
+            .collect();
+        assert_eq!(
+            flags,
+            [
+                ("wt-work".into(), true),
+                (String::new(), false),
+                ("wt0".into(), false)
+            ]
+        );
+        // One daemon: its own rule comes back whenever it starts.
+        assert_eq!(
+            rs.uncovered(&chain, &["wt-work".to_owned()]),
+            Vec::<&str>::new()
+        );
+        // Two: NetBird's rules alone are no cover, even for both at once (after a reload).
+        let both = parse(&RULESET.replace(r#"{"accept": null}]}},
+      {"rule": {"family": "inet", "table": "filter", "chain": "input", "handle": 4"#, r#"{"accept": null}]}},
+      {"rule": {"family": "inet", "table": "filter", "chain": "input", "handle": 13, "expr": [
+        {"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "wt-lab"}}, {"counter": {"packets": 0, "bytes": 0}}, {"accept": null}]}},
+      {"rule": {"family": "inet", "table": "filter", "chain": "input", "handle": 4"#))
+        .unwrap();
+        let two = vec!["wt-lab".to_owned(), "wt-work".to_owned()];
+        assert_eq!(both.uncovered(&chain, &two), ["wt-lab", "wt-work"]);
+        assert_eq!(both.held_by_netbird(&chain, &two), ["wt-lab", "wt-work"]);
+        // The same form with a comment, with a set, or with one more match is the machine's own.
+        for (from, to) in [
+            (
+                r#""handle": 12, "expr""#,
+                r#""handle": 12, "comment": "NetBird", "expr""#,
+            ),
+            (r#""right": "wt-work""#, r#""right": {"set": ["wt-work"]}"#),
+            (
+                r#"{"counter": {"packets": 3, "bytes": 252}}"#,
+                r#"{"match": {"op": "==", "left": {"ct": {"key": "state"}}, "right": ["new"]}}, {"counter": {"packets": 3, "bytes": 252}}"#,
+            ),
+        ] {
+            let own = parse(&RULESET.replacen(from, to, 1)).unwrap();
+            let ifaces = vec!["wt0".to_owned(), "wt-work".to_owned()];
+            assert_eq!(own.uncovered(&chain, &ifaces), Vec::<&str>::new(), "{to}");
+            assert!(own.rules.iter().all(|r| !r.netbirds), "{to}");
+        }
     }
 
     #[test]

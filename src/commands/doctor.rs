@@ -498,15 +498,27 @@ fn check_firewall(sys: &Sys, r: &mut Report, nets: &[Network], statuses: &[(Stri
             );
             continue;
         }
+        let held = rs.held_by_netbird(chain, &ifaces);
+        let mut fix = Vec::new();
+        if !held.is_empty() {
+            fix.push(format!(
+                "Right now NetBird's own rule lets {} in, but it doesn't last.",
+                held.join(", ")
+            ));
+        }
+        fix.push("NetBird's own accept rule is one for all its daemons: each daemon deletes every copy when it starts or stops and adds its own only when none is left, so it lets in one interface at a time, usually that of the daemon that started last.".to_owned());
+        if !held.is_empty() {
+            fix.push("With two NetBird interfaces or more, a rule of exactly that form (iifname \"<interface>\" counter accept, no comment) counts as NetBird's; if one is yours, give it a comment.".to_owned());
+        }
+        fix.extend([
+            format!("Add to that chain in the firewall's configuration (on Arch, /etc/nftables.conf) and reload it, then: sudo {TOOL} restart --all (a configuration that starts with 'flush ruleset' deletes NetBird's own tables on every reload, and the restart rebuilds them)"),
+            format!("  {}", firewall::accept_rule(&ifaces)),
+            format!("  udp dport {{ {} }} accept    # direct connections, optional", ports_list(sys, nets)),
+        ]);
         r.warn(
             "firewall",
-            format!("the firewall's {} {} {} chain drops inbound traffic, and nothing of yours lets {} in", chain.family, chain.table, chain.name, missing.join(", ")),
-            &[
-                "NetBird's own accept rule is shared by all its daemons: it covers at most one and vanishes when any daemon restarts.".to_owned(),
-                format!("Add to that chain in the firewall's configuration (on Arch, /etc/nftables.conf), reload it, then rebuild NetBird's tables, which a reload deletes: sudo {TOOL} restart --all"),
-                format!("  {}", firewall::accept_rule(&ifaces)),
-                format!("  udp dport {{ {} }} accept    # direct connections, optional", ports_list(sys, nets)),
-            ],
+            format!("the firewall's {} {} {} chain drops inbound traffic, and no rule of yours lets {} in", chain.family, chain.table, chain.name, missing.join(", ")),
+            &fix,
         );
     }
 }
@@ -905,5 +917,77 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("sudo multibird restart work"), "{text}");
+    }
+
+    #[test]
+    fn netbirds_own_accept_rule_is_no_cover_for_two_daemons() {
+        const RULESET: &str = r#"{"nftables": [
+          {"metainfo": {"version": "1.1.5"}},
+          {"table": {"family": "ip", "name": "netbird", "handle": 2}},
+          {"table": {"family": "ip", "name": "multibird-work", "handle": 3}},
+          {"table": {"family": "inet", "name": "filter", "handle": 1}},
+          {"chain": {"family": "inet", "table": "filter", "name": "input", "handle": 1, "type": "filter", "hook": "input", "prio": 0, "policy": "drop"}},
+          RULES
+        ]}"#;
+        // NetBird's own rule, and the same as a machine's own (a set, no counter).
+        let netbirds = |iface: &str| {
+            r#"{"rule": {"family": "inet", "table": "filter", "chain": "input", "expr": [
+              {"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "IF"}}, {"counter": {"packets": 0, "bytes": 0}}, {"accept": null}]}}"#
+                .replace("IF", iface)
+        };
+        let own = |ifaces: &str| {
+            r#"{"rule": {"family": "inet", "table": "filter", "chain": "input", "expr": [
+              {"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": {"set": [IFS]}}}, {"accept": null}]}}"#
+                .replace("IFS", ifaces)
+        };
+        let m = Machine::new();
+        m.set_default_daemon(true);
+        assert_eq!(
+            m.run_root(&["add", "work", "--url", "https://net.example.com"])
+                .0,
+            0
+        );
+        assert_eq!(m.run_user(&["login", "work"]).0, 0);
+        let the_rule = r#"iifname { "wt0", "wt-work" } accept"#;
+        for (rules, uncovered, held) in [
+            // After a restart: wt0 by the machine's own rule, wt-work by NetBird's.
+            (
+                format!("{},{}", netbirds("wt-work"), own(r#""wt0""#)),
+                "wt-work",
+                "wt-work",
+            ),
+            // After a firewall reload, both daemons' rules at once: inbound works now, not for good.
+            (
+                format!("{},{}", netbirds("wt-work"), netbirds("wt0")),
+                "wt0, wt-work",
+                "wt0, wt-work",
+            ),
+            // Neither.
+            (own(r#""wt-lab""#), "wt0, wt-work", ""),
+        ] {
+            m.set_ruleset(&RULESET.replace("RULES", &rules));
+            let (_, text) = m.run_root(&["doctor"]);
+            let want = format!("no rule of yours lets {uncovered} in");
+            assert!(text.contains(&want), "missing {want:?} in:\n{text}");
+            let now = format!("Right now NetBird's own rule lets {held} in");
+            assert_eq!(text.contains(&now), !held.is_empty(), "{now:?} in:\n{text}");
+            assert!(text.contains(the_rule), "{text}");
+            assert_eq!(
+                text.contains("counts as NetBird's; if one is yours, give it a comment"),
+                !held.is_empty(),
+                "{text}"
+            );
+            assert!(!text.contains("lets every NetBird interface in"), "{text}");
+        }
+        // The machine's own rule for both: ok, whatever NetBird's rule does.
+        m.set_ruleset(&RULESET.replace(
+            "RULES",
+            &format!("{},{}", netbirds("wt-work"), own(r#""wt0", "wt-work""#)),
+        ));
+        let (code, text) = m.run_root(&["doctor"]);
+        assert!(text.contains("lets every NetBird interface in"), "{text}");
+        assert!(!text.contains("no rule of yours"), "{text}");
+        assert!(text.contains("0 warnings"), "{text}");
+        assert_eq!(code, 0, "{text}");
     }
 }
