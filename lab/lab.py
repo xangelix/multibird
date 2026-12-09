@@ -559,7 +559,15 @@ package() {{
                     return True
             return False
         items = json.loads(p.stdout)["nftables"]
-        return sorted((i["rule"]["chain"], i["rule"]["handle"]) for i in items if "rule" in i and not foreign(i["rule"]))
+
+        def body(rule):
+            # The rule as written, its traffic counters cleared (they move with every packet).
+            return json.dumps([{"counter": None} if "counter" in e else e for e in rule.get("expr", [])], sort_keys=True)
+        rules = sorted((i["rule"]["chain"], i["rule"]["handle"], body(i["rule"])) for i in items if "rule" in i and not foreign(i["rule"]))
+        # The table's own handle: nftables gives a recreated table a new one, while its rules are numbered from
+        # the start again, so the rule handles alone can't tell a kept table from a rebuilt one.
+        table = next((i["table"]["handle"] for i in items if "table" in i), None)
+        return [("table", table)] + rules
 
     def L5_firewall(self):
         tables = self.vm("sudo nft list tables").stdout
@@ -569,15 +577,18 @@ package() {{
         for keep, bounce in (("alpha", "beta"), ("beta", "alpha")):
             before = self._table(keep)
             other_before = self._table(bounce)
+            evid("L5", f"before restarting {bounce}:\n" + self.vm(f"sudo nft -a list table ip multibird-{keep}; sudo nft -a list table ip multibird-{bounce}", check=False).stdout)
             self.vm(f"sudo systemctl restart multibird-{bounce}.service")
             wait(lambda: self.status(bounce).get("daemonStatus") == "Connected", 90, what=f"{bounce} back")
             time.sleep(5)
             after = self._table(keep)
             other_after = self._table(bounce)
+            evid("L5", f"after restarting {bounce}:\n" + self.vm(f"sudo nft -a list table ip multibird-{keep}; sudo nft -a list table ip multibird-{bounce}", check=False).stdout)
             same = before is not None and before == after and len(before) > 0
             rebuilt = other_after is not None and other_after != other_before
             ok &= same and rebuilt
-            lines.append(f"restart {bounce}: {keep}'s table {'kept' if same else 'CHANGED'} ({len(before or [])} rules), {bounce}'s rebuilt {rebuilt}")
+            lines.append(f"restart {bounce}: {keep}'s table {'kept' if same else 'CHANGED'} (table handle {before[0][1] if before else '?'}, {len(before or []) - 1} rules), "
+                         f"{bounce}'s rebuilt {rebuilt} (table handle {other_before[0][1] if other_before else '?'} -> {other_after[0][1] if other_after else '?'})")
             ping = self.vm(f"ping -c 2 -W 3 {NETS[keep]['peer']}.{NETS[keep]['domain']}", check=False, timeout=30).returncode == 0
             ok &= ping
             lines.append(f"{keep} still reaches its peer: {ping}")
