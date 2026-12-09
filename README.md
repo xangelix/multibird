@@ -131,10 +131,14 @@ try works.
   `iifname { "wt0", "wt-work" } accept`. Add it to the firewall's configuration, reload
   the firewall, then `sudo multibird restart --all`: a configuration that starts with
   `flush ruleset` deletes NetBird's own tables too on every reload, and the daemons
-  rebuild them only when they start. With two NetBird interfaces or more, `doctor`
-  doesn't count a rule of exactly NetBird's form (`iifname "wt-work" counter accept`,
-  without a comment), since the next restart may take it away: give a rule of yours in
-  that form a comment.
+  rebuild them only when they start.
+
+  With two NetBird interfaces or more, `doctor` reads a rule of exactly NetBird's form,
+  without a comment, as NetBird's own, and doesn't count it: the next restart may take
+  NetBird's away. That includes a rule you wrote yourself, such as
+  `iifname "wtX" counter accept`. `doctor` then warns that nothing of yours lets `wtX`
+  in. To have it count, add a comment to that rule in your firewall's configuration:
+  `iifname "wtX" counter accept comment "mine"`.
 - **The tray app.** NetBird's tray allows one copy per desktop session, so it shows one
   network at a time: quit it, then `multibird tray <name>` shows another.
 
