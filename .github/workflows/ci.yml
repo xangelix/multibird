@@ -1,0 +1,108 @@
+# Formatting, clippy, tests and documentation on the minimum supported Rust version
+# (Cargo.toml's rust-version) and on the latest stable release, plus a packaging check.
+# Linux only, like multibird. The integration lab (lab/) needs KVM and runs by hand.
+name: CI
+
+# Every push (a branch is checked before main moves to it), pull requests, and by hand.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: "10"
+  RUSTUP_MAX_RETRIES: "10"
+  RUST_BACKTRACE: "1"
+  # The minimum supported Rust version (Cargo.toml's rust-version).
+  MSRV: "1.100.0"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  fmt:
+    name: Format
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$MSRV" --profile minimal --component rustfmt
+      - run: cargo +"$MSRV" fmt --all --check
+
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$MSRV" --profile minimal --component clippy
+      - run: cargo +"$MSRV" clippy --all-targets --locked -- -D warnings
+
+  test:
+    name: Test (${{ matrix.toolchain }})
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: [msrv, stable]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain
+        run: |
+          toolchain=${{ matrix.toolchain }}
+          [ "$toolchain" = msrv ] && toolchain=$MSRV
+          rustup toolchain install "$toolchain" --profile minimal
+          echo "TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+      # The tests use a fake filesystem root and fake systemctl, netbird and nft: they need
+      # no root and change nothing outside temporary directories.
+      - run: cargo +"$TOOLCHAIN" test --all-targets --locked
+
+  docs:
+    name: Docs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$MSRV" --profile minimal
+      - run: cargo +"$MSRV" doc --no-deps --document-private-items --locked
+
+  package:
+    name: Package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$MSRV" --profile minimal
+      - run: cargo +"$MSRV" package --locked
+      - run: cargo +"$MSRV" package --list
